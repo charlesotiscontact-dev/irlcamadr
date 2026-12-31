@@ -6,11 +6,13 @@ import android.app.AlertDialog
 import android.content.*
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.Rect
-import com.pedro.encoder.input.video.facedetector.Face
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.location.*
+import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.common.VideoCodec
 import com.pedro.encoder.input.audio.CustomAudioEffect
-import com.pedro.encoder.input.video.facedetector.FaceDetectorCallback
 import android.graphics.drawable.GradientDrawable
 import android.net.*
 import android.hardware.camera2.CameraCharacteristics as CC
@@ -32,7 +34,7 @@ import kotlin.concurrent.thread
 
 private val DARK = Color.argb(150, 20, 20, 24)
 private val RED = Color.rgb(229, 57, 53)
-private val ACCENT = Color.rgb(255, 145, 0)
+private val ACCENT = Color.rgb(108, 77, 255)
 
 class MainActivity : Activity(), ConnectChecker {
     private lateinit var camera: Camera2Source
@@ -49,6 +51,21 @@ class MainActivity : Activity(), ConnectChecker {
     private var recording: File? = null
     private val faceFilter = FaceFilter()
     private var faceMode = 0
+    private val overlay = ImageObjectFilterRender()
+    private var overlayOn = false
+    private var brb = false
+    private var userMuted = false
+    private var speed = 0
+    private var sentBytes = 0L
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() { drawOverlay(); handler.postDelayed(this, 1000) }
+    }
+    private val gps = object : LocationListener {
+        override fun onLocationChanged(l: Location) { speed = (l.speed * 3.6f).toInt() }
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) { speed = 0 }
+    }
     private lateinit var meter: MeterView
     private lateinit var battery: BatteryView
     private val batteryReceiver = object : BroadcastReceiver() {
@@ -66,7 +83,7 @@ class MainActivity : Activity(), ConnectChecker {
     private var maxZoom = 1f
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun pill(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(26).toFloat() }
+    private fun pill(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(16).toFloat(); setStroke(dp(1), Color.argb(55, 255, 255, 255)) }
     private fun mark(b: View, on: Boolean) { b.background = pill(if (on) ACCENT else DARK) }
     private fun control(label: String, color: Int = DARK, action: (Button) -> Unit) = Button(this).apply {
         text = label; isAllCaps = false; textSize = 13f; setTextColor(Color.WHITE)
@@ -88,21 +105,22 @@ class MainActivity : Activity(), ConnectChecker {
         }
         live = control("LIVE", RED) { toggle() }
         rec = control("● Ghi") { record() }
-        val grid = GridLayout(this).apply { columnCount = 2 }
-        fun icon(btn: Button) {
-            btn.textSize = 18f
+        val grid = GridLayout(this).apply { columnCount = 3 }
+        fun icon(btn: Button, res: Int) {
+            btn.text = ""; btn.foreground = getDrawable(res); btn.foregroundGravity = Gravity.CENTER
             grid.addView(btn, GridLayout.LayoutParams().apply {
-                width = dp(48); height = dp(48); setMargins(dp(4), dp(4), dp(4), dp(4))
+                width = dp(50); height = dp(48); setMargins(dp(4), dp(4), dp(4), dp(4))
             })
         }
-        rec.text = "⏺"
-        icon(control("⚙️") { settings() }); icon(control("🔦") { torch(it) })
-        icon(control("🎤") { mute(it) }); icon(control("🔄") { flip() })
-        icon(rec); icon(control("🙂") { face(it) })
+        icon(control("") { settings() }, R.drawable.ic_settings); icon(control("") { torch(it) }, R.drawable.ic_torch)
+        icon(control("") { mute(it) }, R.drawable.ic_mic); icon(control("") { flip() }, R.drawable.ic_flip)
+        icon(rec, R.drawable.ic_record); icon(control("") { face(it) }, R.drawable.ic_face)
+        icon(control("") { pause(it) }, R.drawable.ic_brb); icon(control("") { lock() }, R.drawable.ic_lock)
+        icon(control("") { snapshot() }, R.drawable.ic_photo)
         val side = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
             background = pill(Color.argb(90, 0, 0, 0))
-            addView(grid); add(live, 104)
+            addView(grid); add(live, 166)
         }
         meter = MeterView(this)
         battery = BatteryView(this)
@@ -140,6 +158,10 @@ class MainActivity : Activity(), ConnectChecker {
     }
 
     override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
+        if (code == 2) {
+            if (results.any { it == PackageManager.PERMISSION_GRANTED }) startGps()
+            return
+        }
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) setup()
         else status.text = "Cần quyền camera và micro"
     }
@@ -164,6 +186,9 @@ class MainActivity : Activity(), ConnectChecker {
         if (want60 && !can60) status.text = "Camera chỉ cho app ngoài 30 FPS, đang chạy 30"
         stream = s
         addZoomButtons()
+        updateOverlay()
+        handler.post(tick)
+        startGps()
     }
 
     private fun manager() = getSystemService(CAMERA_SERVICE) as CameraManager
@@ -230,7 +255,6 @@ class MainActivity : Activity(), ConnectChecker {
             if (target.id != lens.id) camera.openCameraId(target.id)
             if (target.physical != null) camera.openPhysicalCamera(target.physical)
             lens = target
-            if (faceMode > 0) detectFaces()
         }
         zoom = level
         camera.setZoom(level)
@@ -244,7 +268,8 @@ class MainActivity : Activity(), ConnectChecker {
 
     private fun mute(b: Button) {
         if (mic.isMuted()) mic.unMute() else mic.mute()
-        b.text = if (mic.isMuted()) "🔇" else "🎤"
+        userMuted = mic.isMuted()
+        b.foreground = getDrawable(if (mic.isMuted()) R.drawable.ic_mic_off else R.drawable.ic_mic)
         mark(b, mic.isMuted())
     }
 
@@ -259,14 +284,14 @@ class MainActivity : Activity(), ConnectChecker {
         val s = stream ?: return
         if (s.isRecording) {
             s.stopRecord()
-            rec.text = "⏺"; mark(rec, false)
+            rec.foreground = getDrawable(R.drawable.ic_record); mark(rec, false)
             if (!s.isStreaming) meter.listen()
             recording?.let { saveToGallery(it) }
         } else {
             val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), "irl_${System.currentTimeMillis()}.mp4")
             meter.release()
             runCatching { s.startRecord(file.path, listener = RecordController.Listener { }) }
-                .onSuccess { recording = file; rec.text = "⏹"; mark(rec, true) }
+                .onSuccess { recording = file; rec.foreground = getDrawable(R.drawable.ic_stop); mark(rec, true) }
                 .onFailure { status.text = "Không ghi được: ${it.message}" }
         }
     }
@@ -276,7 +301,7 @@ class MainActivity : Activity(), ConnectChecker {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/IRLCam")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PhosDroid")
         }
         thread {
             runCatching {
@@ -306,7 +331,7 @@ class MainActivity : Activity(), ConnectChecker {
             }.also { box.addView(it) }
         }
         fun check(t: String, key: String) =
-            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key != "h265") }.also { box.addView(it) }
+            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key != "h265" && key != "hud") }.also { box.addView(it) }
         val text = InputType.TYPE_CLASS_TEXT
         val url = field("Máy chủ (srt://, srtla://, rtmp://)", prefs.getString("url", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
         val key = field("Streamid / stream key (để trống nếu link đã có)", prefs.getString("key", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -316,6 +341,9 @@ class MainActivity : Activity(), ConnectChecker {
         val res = choice("Độ phân giải", listOf("720p", "1080p", "480p"), "res")
         val fps = choice("FPS", listOf("30", "60"), "fps")
         val h265 = check("Nén H.265 (nhẹ mạng hơn, máy chủ phải hỗ trợ)", "h265")
+        val hud = check("Hiện giờ và tốc độ GPS trên stream", "hud")
+        val caption = field("Chữ hiện trên stream (tên, kênh...)", prefs.getString("title", "")!!, text)
+        val away = field("Chữ màn hình tạm nghỉ", prefs.getString("brb", "Quay lại ngay")!!, text)
         val retry = check("Tự kết nối lại", "retry")
         val abr = check("Tự giảm bitrate khi mạng yếu", "abr")
         AlertDialog.Builder(this).setTitle("Cài đặt").setView(ScrollView(this).apply { addView(box) })
@@ -326,7 +354,8 @@ class MainActivity : Activity(), ConnectChecker {
                     .putInt("latency", (latency.text.toString().toIntOrNull() ?: 2000).coerceIn(120, 15000))
                     .putString("pass", pass.text.toString())
                     .putInt("res", res.selectedItemPosition).putInt("fps", fps.selectedItemPosition)
-                    .putBoolean("h265", h265.isChecked).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
+                    .putBoolean("h265", h265.isChecked).putBoolean("hud", hud.isChecked)
+                    .putString("title", caption.text.toString()).putString("brb", away.text.toString()).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
                 recreate()
             }
             .setNegativeButton("Huỷ", null)
@@ -382,6 +411,7 @@ class MainActivity : Activity(), ConnectChecker {
         if (listOf("rtmp://", "rtmps://", "srt://", "srtla://").none { server.startsWith(it) }) return settings()
         bitrateAdapter.setMaxBitrate(videoBitrate())
         bitrateAdapter.reset()
+        sentBytes = 0
         s.getStreamClient().setReTries(if (prefs.getBoolean("retry", true)) 10 else 0)
         meter.release()
         s.startStream(runCatching { target(server, key) }.getOrElse { return stop("Link sai, cần dạng srtla://host:port") })
@@ -412,33 +442,104 @@ class MainActivity : Activity(), ConnectChecker {
     }
     override fun onNewBitrate(bitrate: Long) = ui {
         if (prefs.getBoolean("abr", true)) bitrateAdapter.adaptBitrate(bitrate, stream?.getStreamClient()?.hasCongestion() == true)
-        status.text = "● LIVE ${bitrate / 1000} kbps" + (srtla?.stats() ?: "")
+        sentBytes += bitrate / 8
+        val hot = Build.VERSION.SDK_INT >= 29 &&
+            getSystemService(PowerManager::class.java).currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        status.text = "● LIVE ${bitrate / 1000} kbps · ${sentBytes / 1_000_000} MB" +
+            (if (hot) " · MÁY NÓNG" else "") + (srtla?.stats() ?: "")
     }
     // Thư viện gọi hàm này cả khi app tự dừng, nên không ghi đè thông báo lỗi
     override fun onDisconnect() {}
     override fun onAuthError() = ui { stop("Sai tài khoản hoặc mật khẩu") }
     override fun onAuthSuccess() {}
 
-    private fun detectFaces() = camera.enableFaceDetection(object : FaceDetectorCallback {
-        override fun onGetFaces(faces: Array<Face>, scaleSensor: Rect?, sensorOrientation: Int) {
-            scaleSensor?.let { faceFilter.update(faces, it) }
-        }
-    })
-
     private fun face(b: Button) {
         val s = stream ?: return
         val next = (faceMode + 1) % 5
         faceFilter.setMode(next == 2 || next == 4, next >= 3)
-        if (next == 0) {
-            s.getGlInterface().clearFilters()
-            camera.disableFaceDetection()
-        } else if (faceMode == 0) {
-            if (!detectFaces()) { status.text = "Camera này không hỗ trợ dò mặt"; return }
-            s.getGlInterface().setFilter(faceFilter)
-        }
+        if (next == 0) s.getGlInterface().removeFilter(faceFilter)
+        else if (faceMode == 0) s.getGlInterface().addFilter(0, faceFilter)
         faceMode = next
         status.text = listOf("Đã tắt che", "Làm mờ mặt", "Pixel mặt", "Mờ nền, chừa mặt", "Pixel nền, chừa mặt")[next]
         mark(b, next > 0)
+    }
+
+    private fun drawOverlay() {
+        if (!overlayOn) return
+        val bitmap = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 34f; isFakeBoldText = true; setShadowLayer(6f, 0f, 2f, Color.BLACK)
+        }
+        val clock = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis()).toString()
+        if (brb) {
+            canvas.drawColor(Color.rgb(23, 18, 43))
+            paint.textAlign = Paint.Align.CENTER
+            canvas.drawText(clock, 640f, 440f, paint)
+            paint.textSize = 72f
+            canvas.drawText(prefs.getString("brb", "Quay lại ngay")!!, 640f, 360f, paint)
+        } else {
+            var y = 690f
+            if (prefs.getBoolean("hud", false)) { canvas.drawText("$clock  ·  $speed km/h", 30f, y, paint); y -= 46f }
+            canvas.drawText(prefs.getString("title", "")!!, 30f, y, paint)
+        }
+        overlay.setImage(bitmap)
+    }
+
+    private fun updateOverlay() {
+        val gl = stream?.getGlInterface() ?: return
+        val need = brb || prefs.getBoolean("hud", false) || prefs.getString("title", "")!!.isNotEmpty()
+        val add = need && !overlayOn
+        if (!need && overlayOn) gl.removeFilter(overlay)
+        overlayOn = need
+        drawOverlay()
+        if (add) gl.addFilter(overlay)
+    }
+
+    private fun startGps() {
+        if (!prefs.getBoolean("hud", false)) return
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 2)
+            return
+        }
+        runCatching {
+            getSystemService(LocationManager::class.java)
+                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gps)
+        }
+    }
+
+    private fun pause(b: Button) {
+        if (stream == null) return
+        brb = !brb
+        if (brb) mic.mute() else if (!userMuted) mic.unMute()
+        mark(b, brb)
+        updateOverlay()
+        status.text = if (brb) "Tạm nghỉ: đã che hình và tắt mic" else "Đã quay lại"
+    }
+
+    private fun lock() {
+        val root = preview.parent as FrameLayout
+        root.addView(TextView(this).apply {
+            text = "Đã khóa cảm ứng · giữ để mở"; setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(60), 0, 0)
+            setOnLongClickListener { root.removeView(it); true }
+        }, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun snapshot() {
+        stream?.getGlInterface()?.takePhoto { bitmap ->
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "phos_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            }
+            thread {
+                val ok = runCatching {
+                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+                    contentResolver.openOutputStream(uri)!!.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                }.isSuccess
+                runOnUiThread { status.text = if (ok) "Đã lưu ảnh" else "Không lưu được ảnh" }
+            }
+        }
     }
 
     override fun onResume() {
@@ -453,6 +554,8 @@ class MainActivity : Activity(), ConnectChecker {
 
     override fun onDestroy() {
         unregisterReceiver(batteryReceiver)
+        handler.removeCallbacks(tick)
+        getSystemService(LocationManager::class.java).removeUpdates(gps)
         stream?.release()
         closeSrtla()
         super.onDestroy()

@@ -1,4 +1,4 @@
-# IRL Cam (Android)
+# PhosDroid IRL (Android)
 Livestream RTMP/RTMPS/SRT 720p30, có nút zoom góc siêu rộng, 1x, 2x, 4x và chụm hai ngón để zoom.
 
 ## Lấy file APK
