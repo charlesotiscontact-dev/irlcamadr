@@ -20,13 +20,16 @@ public class FaceFilter extends BaseFilterRender {
         + "uniform mat4 uMVPMatrix; uniform mat4 uSTMatrix; varying vec2 vUv;"
         + "void main(){ gl_Position=uMVPMatrix*aPosition; vUv=(uSTMatrix*aTextureCoord).xy; }";
     private static final String FRAGMENT = "precision mediump float; uniform sampler2D uSampler;"
-        + "uniform vec4 uFaces[5]; uniform float uPixel; uniform float uInvert; varying vec2 vUv;"
+        + "uniform vec4 uFaces[5]; uniform float uPixel; uniform float uInvert; uniform float uStrength; varying vec2 vUv;"
+        + "vec4 cell(vec2 i,vec2 g){ vec4 s=vec4(0.0); for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++)"
+        + " s+=texture2D(uSampler,(i+0.5+vec2(float(x),float(y))*0.33)/g); return s/9.0; }"
         + "void main(){ float m=0.0; for(int i=0;i<5;i++){ vec4 f=uFaces[i];"
         + "  if(f.z>0.0) m=max(m,1.0-smoothstep(0.85,1.1,length((vUv-f.xy)/f.zw))); }"
         + " m=mix(m,1.0-m,uInvert); vec4 c=texture2D(uSampler,vUv); vec4 e=c;"
-        + " if(m>0.0){ if(uPixel>0.5){ vec2 g=vec2(40.0,22.5); e=texture2D(uSampler,(floor(vUv*g)+0.5)/g); }"
-        + "  else { e=vec4(0.0); for(int x=0;x<5;x++) for(int y=0;y<5;y++)"
-        + "   e+=texture2D(uSampler,vUv+(vec2(float(x),float(y))-2.0)*vec2(0.01,0.018)); e/=25.0; } }"
+        + " if(m>0.0){ float n=mix(96.0,9.0,uStrength); vec2 g=vec2(n,n*0.5625);"
+        + "  if(uPixel>0.5) e=cell(floor(vUv*g),g);"
+        + "  else { vec2 q=vUv*g-0.5; vec2 i=floor(q); vec2 t=smoothstep(0.0,1.0,fract(q));"
+        + "   e=mix(mix(cell(i,g),cell(i+vec2(1.0,0.0),g),t.x),mix(cell(i+vec2(0.0,1.0),g),cell(i+vec2(1.0,1.0),g),t.x),t.y); } }"
         + " gl_FragColor=mix(c,e,m); }";
 
     private static class Track { final float[] now = new float[4], goal = new float[4]; long seen; }
@@ -40,6 +43,7 @@ public class FaceFilter extends BaseFilterRender {
     private final float[] flip = new float[16];
     private final int[] fbo = new int[1], tex = new int[1];
     private volatile boolean busy;
+    public volatile float strength = 0.6f;
     private volatile float pixel, invert;
     private boolean locked;
     private int program, aPosition, aTexture, misses, rotation, owner = -1;
@@ -93,6 +97,7 @@ public class FaceFilter extends BaseFilterRender {
         GLES20.glUniformMatrix4fv(uniform("uMVPMatrix"), 1, false, MVPMatrix, 0);
         GLES20.glUniform4fv(uniform("uFaces"), 5, animate(), 0);
         GLES20.glUniform1f(uniform("uPixel"), pixel);
+        GLES20.glUniform1f(uniform("uStrength"), strength);
         GLES20.glUniform1f(uniform("uInvert"), invert);
     }
 

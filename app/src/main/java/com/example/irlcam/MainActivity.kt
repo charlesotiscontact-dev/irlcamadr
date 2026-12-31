@@ -51,6 +51,8 @@ class MainActivity : Activity(), ConnectChecker {
     private var recording: File? = null
     private val faceFilter = FaceFilter()
     private var faceMode = 0
+    private lateinit var blurBar: LinearLayout
+    private lateinit var vpnButton: Button
     private val overlay = ImageObjectFilterRender()
     private var overlayOn = false
     private var brb = false
@@ -59,7 +61,7 @@ class MainActivity : Activity(), ConnectChecker {
     private var sentBytes = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
-        override fun run() { drawOverlay(); handler.postDelayed(this, 1000) }
+        override fun run() { drawOverlay(); mark(vpnButton, vpnOn()); handler.postDelayed(this, 1000) }
     }
     private val gps = object : LocationListener {
         override fun onLocationChanged(l: Location) { speed = (l.speed * 3.6f).toInt() }
@@ -120,7 +122,11 @@ class MainActivity : Activity(), ConnectChecker {
         val side = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
             background = pill(Color.argb(90, 0, 0, 0))
-            addView(grid); add(live, 166)
+            addView(grid)
+            vpnButton = control("") { tailscale() }.apply {
+                foreground = getDrawable(R.drawable.ic_vpn); foregroundGravity = Gravity.CENTER
+            }
+            addView(LinearLayout(context).apply { add(vpnButton, 50); add(live, 108) })
         }
         meter = MeterView(this)
         battery = BatteryView(this)
@@ -134,6 +140,23 @@ class MainActivity : Activity(), ConnectChecker {
             override fun process(pcmBuffer: ByteArray) = pcmBuffer.also { meter.feed(it, it.size) }
         })
         zoomBar = LinearLayout(this)
+        faceFilter.strength = prefs.getInt("blur", 60) / 100f
+        blurBar = LinearLayout(this).apply {
+            background = pill(DARK); gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            setPadding(dp(14), dp(2), dp(6), dp(2))
+            addView(TextView(context).apply { text = "Độ mờ"; setTextColor(Color.WHITE) })
+            addView(SeekBar(context).apply {
+                max = 100; progress = prefs.getInt("blur", 60)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                        faceFilter.strength = value / 100f
+                        prefs.edit().putInt("blur", value).apply()
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar) {}
+                    override fun onStopTrackingTouch(bar: SeekBar) {}
+                })
+            }, LinearLayout.LayoutParams(dp(200), dp(36)))
+        }
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
             setBackgroundColor(Color.BLACK)
@@ -142,6 +165,7 @@ class MainActivity : Activity(), ConnectChecker {
             addView(side, at(Gravity.END or Gravity.BOTTOM))
             addView(corner, at(Gravity.TOP or Gravity.END))
             addView(zoomBar, at(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            addView(blurBar, at(Gravity.BOTTOM or Gravity.START).apply { bottomMargin = dp(64) })
         })
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -379,6 +403,11 @@ class MainActivity : Activity(), ConnectChecker {
         require(uri.port > 0)
         val relay = Srtla(uri.host!!, uri.port)
         srtla = relay
+        // Địa chỉ Tailscale chỉ đi được qua VPN nên không tách ra Wi-Fi/4G
+        if (uri.host!!.startsWith("100.") || uri.host!!.endsWith(".ts.net")) {
+            relay.addLink("VPN") {}
+            return "srt://127.0.0.1:${relay.localPort()}${uri.encodedPath.orEmpty()}?${uri.encodedQuery}"
+        }
         val manager = getSystemService(ConnectivityManager::class.java)
         listOf("WiFi" to NetworkCapabilities.TRANSPORT_WIFI, "4G/5G" to NetworkCapabilities.TRANSPORT_CELLULAR)
             .forEach { (name, transport) ->
@@ -460,6 +489,7 @@ class MainActivity : Activity(), ConnectChecker {
         if (next == 0) s.getGlInterface().removeFilter(faceFilter)
         else if (faceMode == 0) s.getGlInterface().addFilter(0, faceFilter)
         faceMode = next
+        blurBar.visibility = if (next > 0) View.VISIBLE else View.GONE
         status.text = listOf("Đã tắt che", "Làm mờ mặt", "Pixel mặt", "Mờ nền, chừa mặt", "Pixel nền, chừa mặt")[next]
         mark(b, next > 0)
     }
@@ -540,6 +570,32 @@ class MainActivity : Activity(), ConnectChecker {
                 runOnUiThread { status.text = if (ok) "Đã lưu ảnh" else "Không lưu được ảnh" }
             }
         }
+    }
+
+    private fun vpnOn(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        return manager.allNetworks.any {
+            manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    // Bật/tắt VPN của app Tailscale mà không phải mở nó ra
+    private fun tailscale() {
+        if (stream?.isStreaming == true) {
+            status.text = "Dừng live trước khi đổi VPN"
+            return
+        }
+        val app = "com.tailscale.ipn"
+        if (packageManager.getLaunchIntentForPackage(app) == null) {
+            status.text = "Cài Tailscale và đăng nhập một lần trước"
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$app"))) }
+            return
+        }
+        val on = vpnOn()
+        val action = "$app." + if (on) "DISCONNECT_VPN" else "CONNECT_VPN"
+        runCatching { startActivity(Intent(action).setPackage(app)) }
+            .onFailure { sendBroadcast(Intent(action).setClassName(app, "$app.IPNReceiver")) }
+        status.text = if (on) "Đang tắt Tailscale..." else "Đang bật Tailscale..."
     }
 
     override fun onResume() {
