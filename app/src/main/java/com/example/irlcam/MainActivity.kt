@@ -3,61 +3,93 @@ package com.example.irlcam
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.content.*
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.*
 import android.hardware.camera2.CameraCharacteristics as CC
 import android.hardware.camera2.CameraManager
-import android.os.Build
-import android.os.Bundle
+import android.os.*
+import android.provider.MediaStore
+import android.text.InputType
 import android.view.*
 import android.widget.*
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.video.Camera2Source
+import com.pedro.library.base.recording.RecordController
 import com.pedro.library.generic.GenericStream
+import com.pedro.library.util.BitrateAdapter
+import java.io.File
 import java.util.Locale
+import kotlin.concurrent.thread
+
+private val DARK = Color.argb(150, 20, 20, 24)
+private val RED = Color.rgb(229, 57, 53)
+private val ACCENT = Color.rgb(255, 145, 0)
 
 class MainActivity : Activity(), ConnectChecker {
     private lateinit var camera: Camera2Source
+    private val mic = MicrophoneSource()
     private var stream: GenericStream? = null
     private lateinit var preview: SurfaceView
     private lateinit var status: TextView
-    private lateinit var button: Button
+    private lateinit var timer: Chronometer
+    private lateinit var live: Button
+    private lateinit var rec: Button
     private lateinit var zoomBar: LinearLayout
-    private var mainId = "0"
+    private val prefs by lazy { getPreferences(0) }
+    private val bitrateAdapter = BitrateAdapter { stream?.setVideoBitrateOnFly(it) }
+    private var recording: File? = null
+    private var srtla: Srtla? = null
+    private val callbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private data class Lens(val id: String, val physical: String? = null)
     private var lens = Lens("0")
+    private var mainId = "0"
     private var zoom = 1f
     private var minZoom = 1f
     private var maxZoom = 1f
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun pill(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(26).toFloat() }
+    private fun mark(b: View, on: Boolean) { b.background = pill(if (on) ACCENT else DARK) }
+    private fun control(label: String, color: Int = DARK, action: (Button) -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; textSize = 13f; setTextColor(Color.WHITE)
+        background = pill(color); stateListAnimator = null; setPadding(0, 0, 0, 0)
+        setOnClickListener { action(this) }
+    }
+    private fun LinearLayout.add(v: View, w: Int) =
+        addView(v, LinearLayout.LayoutParams(dp(w), dp(46)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
+    private fun at(gravity: Int) = FrameLayout.LayoutParams(-2, -2, gravity).apply { setMargins(dp(12), dp(8), dp(12), dp(8)) }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         preview = SurfaceView(this)
-        status = TextView(this).apply { setTextColor(Color.WHITE); text = "Sẵn sàng" }
-        val url = EditText(this).apply {
-            hint = "rtmp://server/app/key hoặc srt://host:port"
-            setText(getPreferences(0).getString("url", ""))
-            setSingleLine(); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-        }
-        button = Button(this).apply { text = "Phát"; setOnClickListener { toggle(url.text.toString().trim()) } }
+        status = TextView(this).apply { text = "Sẵn sàng"; setTextColor(Color.WHITE); maxWidth = dp(420) }
+        timer = Chronometer(this).apply { setTextColor(Color.WHITE); visibility = View.GONE; setPadding(dp(10), 0, 0, 0) }
         val top = LinearLayout(this).apply {
+            background = pill(DARK); setPadding(dp(14), dp(7), dp(14), dp(7)); addView(status); addView(timer)
+        }
+        live = control("LIVE", RED) { toggle() }
+        rec = control("● Ghi") { record() }
+        val side = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(LinearLayout(context).apply {
-                addView(url, LinearLayout.LayoutParams(0, -2, 1f)); addView(button)
-            })
-            addView(status)
+            add(control("⚙ Cài đặt") { settings() }, 80)
+            add(control("Đèn") { torch(it) }, 80)
+            add(control("Mic bật") { mute(it) }, 80)
+            add(control("Lật") { flip() }, 80)
+            add(rec, 80); add(live, 80)
         }
         zoomBar = LinearLayout(this)
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
             setBackgroundColor(Color.BLACK)
             addView(preview, FrameLayout.LayoutParams(-1, -1))
-            addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-            addView(zoomBar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            addView(top, at(Gravity.TOP or Gravity.START))
+            addView(side, at(Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(zoomBar, at(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         })
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -78,11 +110,15 @@ class MainActivity : Activity(), ConnectChecker {
         else status.text = "Cần quyền camera và micro"
     }
 
+    private fun videoBitrate() = prefs.getInt("kbps", 3000) * 1000
+
     private fun setup() {
         camera = Camera2Source(this)
-        val s = GenericStream(this, this, camera, MicrophoneSource())
-        if (!s.prepareVideo(1280, 720, 3_000_000) || !s.prepareAudio(48000, true, 128_000)) {
-            status.text = "Máy không hỗ trợ cấu hình 720p"
+        val s = GenericStream(this, this, camera, mic)
+        val (w, h) = listOf(1280 to 720, 1920 to 1080, 854 to 480)[prefs.getInt("res", 0)]
+        val fps = if (prefs.getInt("fps", 0) == 1) 60 else 30
+        if (!s.prepareVideo(w, h, videoBitrate(), fps) || !s.prepareAudio(48000, true, 128_000)) {
+            status.text = "Máy không hỗ trợ cấu hình này, hãy đổi trong Cài đặt"
             return
         }
         s.startPreview(preview, true)
@@ -105,7 +141,6 @@ class MainActivity : Activity(), ConnectChecker {
     }
 
     private fun addZoomButtons() {
-        zoomBar.addView(Button(this).apply { text = "Info"; setOnClickListener { showInfo() } })
         mainId = manager().cameraIdList.firstOrNull { info(it)?.get(CC.LENS_FACING) == CC.LENS_FACING_BACK } ?: return
         lens = Lens(mainId)
         val main = info(mainId) ?: return
@@ -143,10 +178,10 @@ class MainActivity : Activity(), ConnectChecker {
     }
 
     private fun addButton(value: Float, action: () -> Unit) {
-        zoomBar.addView(Button(this).apply {
-            text = String.format(Locale.US, "%.1fx", value)
-            setOnClickListener { action() }
-        })
+        zoomBar.add(control(String.format(Locale.US, "%.1fx", value)) { b ->
+            action()
+            for (i in 0 until zoomBar.childCount) mark(zoomBar.getChildAt(i), zoomBar.getChildAt(i) == b)
+        }, 56)
     }
 
     private fun setZoom(target: Lens, level: Float) {
@@ -160,35 +195,187 @@ class MainActivity : Activity(), ConnectChecker {
         camera.setZoom(level)
     }
 
-    private fun toggle(url: String) {
+    private fun torch(b: Button) {
+        if (stream == null) return
+        if (camera.isLanternEnabled()) camera.disableLantern() else runCatching { camera.enableLantern() }
+        mark(b, camera.isLanternEnabled())
+    }
+
+    private fun mute(b: Button) {
+        if (mic.isMuted()) mic.unMute() else mic.mute()
+        b.text = if (mic.isMuted()) "Mic tắt" else "Mic bật"
+        mark(b, mic.isMuted())
+    }
+
+    private fun flip() {
+        if (stream == null) return
+        val front = cameraIds().firstOrNull { info(it)?.get(CC.LENS_FACING) == CC.LENS_FACING_FRONT } ?: return
+        setZoom(if (lens.id == front) Lens(mainId) else Lens(front), 1f)
+        for (i in 0 until zoomBar.childCount) mark(zoomBar.getChildAt(i), false)
+    }
+
+    private fun record() {
         val s = stream ?: return
-        if (s.isStreaming) return stop("Đã dừng")
-        if (listOf("rtmp://", "rtmps://", "srt://").none { url.startsWith(it) }) {
-            status.text = "Nhập địa chỉ rtmp://, rtmps:// hoặc srt://"
+        if (s.isRecording) {
+            s.stopRecord()
+            rec.text = "● Ghi"; mark(rec, false)
+            recording?.let { saveToGallery(it) }
+        } else {
+            val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), "irl_${System.currentTimeMillis()}.mp4")
+            runCatching { s.startRecord(file.path, listener = RecordController.Listener { }) }
+                .onSuccess { recording = file; rec.text = "■ Dừng ghi"; mark(rec, true) }
+                .onFailure { status.text = "Không ghi được: ${it.message}" }
+        }
+    }
+
+    private fun saveToGallery(file: File) {
+        if (Build.VERSION.SDK_INT < 29) return
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/IRLCam")
+        }
+        thread {
+            runCatching {
+                val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
+                contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+                file.delete()
+            }
+        }
+    }
+
+    private fun settings() {
+        if (stream?.let { it.isStreaming || it.isRecording } == true) {
+            Toast.makeText(this, "Dừng live và ghi hình trước", Toast.LENGTH_SHORT).show()
             return
         }
-        getPreferences(0).edit().putString("url", url).apply()
-        s.startStream(url)
-        button.text = "Dừng"
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), 0, dp(22), 0) }
+        fun title(t: String) = box.addView(TextView(this).apply { text = t; setTextColor(ACCENT); setPadding(0, dp(10), 0, 0) })
+        fun field(t: String, value: String, type: Int): EditText {
+            title(t)
+            return EditText(this).apply { setSingleLine(); inputType = type; setText(value) }.also { box.addView(it) }
+        }
+        fun choice(t: String, options: List<String>, key: String): Spinner {
+            title(t)
+            return Spinner(this).apply {
+                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, options)
+                setSelection(prefs.getInt(key, 0))
+            }.also { box.addView(it) }
+        }
+        fun check(t: String, key: String) =
+            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, true) }.also { box.addView(it) }
+        val text = InputType.TYPE_CLASS_TEXT
+        val url = field("Máy chủ (srt://, srtla://, rtmp://)", prefs.getString("url", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
+        val key = field("Streamid / stream key (để trống nếu link đã có)", prefs.getString("key", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val latency = field("SRT latency (ms)", prefs.getInt("latency", 2000).toString(), InputType.TYPE_CLASS_NUMBER)
+        val pass = field("SRT passphrase (nếu có)", prefs.getString("pass", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val kbps = field("Bitrate video (kbps)", prefs.getInt("kbps", 3000).toString(), InputType.TYPE_CLASS_NUMBER)
+        val res = choice("Độ phân giải", listOf("720p", "1080p", "480p"), "res")
+        val fps = choice("FPS", listOf("30", "60"), "fps")
+        val retry = check("Tự kết nối lại", "retry")
+        val abr = check("Tự giảm bitrate khi mạng yếu", "abr")
+        AlertDialog.Builder(this).setTitle("Cài đặt").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Lưu") { _, _ ->
+                prefs.edit()
+                    .putString("url", url.text.toString().trim()).putString("key", key.text.toString().trim())
+                    .putInt("kbps", (kbps.text.toString().toIntOrNull() ?: 3000).coerceIn(300, 20000))
+                    .putInt("latency", (latency.text.toString().toIntOrNull() ?: 2000).coerceIn(120, 15000))
+                    .putString("pass", pass.text.toString())
+                    .putInt("res", res.selectedItemPosition).putInt("fps", fps.selectedItemPosition)
+                    .putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
+                recreate()
+            }
+            .setNegativeButton("Huỷ", null)
+            .setNeutralButton("Thông tin camera") { _, _ -> showInfo() }
+            .show()
+    }
+
+    private fun target(server: String, key: String): String {
+        if (!server.startsWith("srt")) return if (key.isEmpty()) server else server.trimEnd('/') + "/" + key
+        var url = server
+        fun param(name: String, value: String) {
+            if (value.isNotEmpty() && "$name=" !in url) url += (if ('?' in url) "&" else "?") + "$name=$value"
+        }
+        param("streamid", key)
+        // Thư viện bắt buộc có streamid, máy chủ không cần thì sẽ bỏ qua
+        if (Uri.parse(server).path.orEmpty().trim('/').isEmpty()) param("streamid", "live")
+        param("latency", prefs.getInt("latency", 2000).toString())
+        param("passphrase", prefs.getString("pass", "")!!)
+        if (!url.startsWith("srtla://")) return url
+        val uri = Uri.parse(url)
+        require(uri.port > 0)
+        val relay = Srtla(uri.host!!, uri.port)
+        srtla = relay
+        val manager = getSystemService(ConnectivityManager::class.java)
+        listOf("WiFi" to NetworkCapabilities.TRANSPORT_WIFI, "4G/5G" to NetworkCapabilities.TRANSPORT_CELLULAR)
+            .forEach { (name, transport) ->
+                val request = NetworkRequest.Builder().addTransportType(transport)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        runCatching { relay.addLink(name) { network.bindSocket(it) } }
+                    }
+                    override fun onLost(network: Network) { relay.removeLink(name) }
+                }
+                manager.requestNetwork(request, callback)
+                callbacks.add(callback)
+            }
+        return "srt://127.0.0.1:${relay.localPort()}${uri.encodedPath.orEmpty()}?${uri.encodedQuery}"
+    }
+
+    private fun closeSrtla() {
+        srtla?.close(); srtla = null
+        val manager = getSystemService(ConnectivityManager::class.java)
+        callbacks.forEach { runCatching { manager.unregisterNetworkCallback(it) } }
+        callbacks.clear()
+    }
+
+    private fun toggle() {
+        val s = stream ?: return
+        if (s.isStreaming) return stop("Đã dừng")
+        val server = prefs.getString("url", "")!!
+        val key = prefs.getString("key", "")!!
+        if (listOf("rtmp://", "rtmps://", "srt://", "srtla://").none { server.startsWith(it) }) return settings()
+        bitrateAdapter.setMaxBitrate(videoBitrate())
+        bitrateAdapter.reset()
+        s.getStreamClient().setReTries(if (prefs.getBoolean("retry", true)) 10 else 0)
+        s.startStream(runCatching { target(server, key) }.getOrElse { return stop("Link sai, cần dạng srtla://host:port") })
+        live.text = "DỪNG"
     }
 
     private fun stop(message: String) {
         stream?.stopStream()
-        button.text = "Phát"
+        closeSrtla()
+        live.text = "LIVE"
+        timer.stop(); timer.visibility = View.GONE
         status.text = message
     }
 
-    private fun show(message: String) = runOnUiThread { status.text = message }
-    override fun onConnectionStarted(url: String) { show("Đang kết nối...") }
-    override fun onConnectionSuccess() { show("LIVE") }
-    override fun onConnectionFailed(reason: String) { runOnUiThread { stop("Lỗi: $reason") } }
-    override fun onNewBitrate(bitrate: Long) { show("LIVE ${bitrate / 1000} kbps") }
-    override fun onDisconnect() { show("Đã ngắt kết nối") }
-    override fun onAuthError() { runOnUiThread { stop("Sai tài khoản hoặc mật khẩu") } }
-    override fun onAuthSuccess() { show("Xác thực xong") }
+    private fun ui(block: () -> Unit) = runOnUiThread { block() }
+    override fun onConnectionStarted(url: String) = ui { status.text = "Đang kết nối..." }
+    override fun onConnectionSuccess() = ui {
+        status.text = "● LIVE"
+        timer.base = SystemClock.elapsedRealtime(); timer.visibility = View.VISIBLE; timer.start()
+    }
+    override fun onConnectionFailed(reason: String) = ui {
+        val s = stream
+        if (s != null && s.isStreaming) {
+            if (s.getStreamClient().reTry(5000, reason)) status.text = "Thử kết nối lại: $reason"
+            else stop("Lỗi: $reason")
+        }
+    }
+    override fun onNewBitrate(bitrate: Long) = ui {
+        if (prefs.getBoolean("abr", true)) bitrateAdapter.adaptBitrate(bitrate, stream?.getStreamClient()?.hasCongestion() == true)
+        status.text = "● LIVE ${bitrate / 1000} kbps" + (srtla?.stats() ?: "")
+    }
+    // Thư viện gọi hàm này cả khi app tự dừng, nên không ghi đè thông báo lỗi
+    override fun onDisconnect() {}
+    override fun onAuthError() = ui { stop("Sai tài khoản hoặc mật khẩu") }
+    override fun onAuthSuccess() {}
 
     override fun onDestroy() {
         stream?.release()
+        closeSrtla()
         super.onDestroy()
     }
 }
