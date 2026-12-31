@@ -31,6 +31,7 @@ public class Srtla {
     public Srtla(String host, int port) throws IOException {
         local = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
         local.setSoTimeout(100);
+        local.setReceiveBufferSize(4_000_000); // khung hình lớn ở 60 FPS đến theo cụm
         start(() -> {
             remote = new InetSocketAddress(host, port); // phân giải DNS ngoài luồng giao diện
             byte[] b = new byte[2048];
@@ -57,6 +58,7 @@ public class Srtla {
         Link l = new Link();
         l.name = name;
         l.socket = new DatagramSocket();
+        l.socket.setSendBufferSize(4_000_000);
         binder.bind(l.socket);
         links.add(l);
         start(() -> {

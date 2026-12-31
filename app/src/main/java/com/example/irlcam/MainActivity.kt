@@ -6,6 +6,11 @@ import android.app.AlertDialog
 import android.content.*
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
+import com.pedro.encoder.input.video.facedetector.Face
+import com.pedro.common.VideoCodec
+import com.pedro.encoder.input.audio.CustomAudioEffect
+import com.pedro.encoder.input.video.facedetector.FaceDetectorCallback
 import android.graphics.drawable.GradientDrawable
 import android.net.*
 import android.hardware.camera2.CameraCharacteristics as CC
@@ -42,6 +47,15 @@ class MainActivity : Activity(), ConnectChecker {
     private val prefs by lazy { getPreferences(0) }
     private val bitrateAdapter = BitrateAdapter { stream?.setVideoBitrateOnFly(it) }
     private var recording: File? = null
+    private val faceFilter = FaceFilter()
+    private var faceMode = 0
+    private lateinit var meter: MeterView
+    private lateinit var battery: BatteryView
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            battery.set(i.getIntExtra("level", 0) * 100 / i.getIntExtra("scale", 100), i.getIntExtra("plugged", 0) != 0)
+        }
+    }
     private var srtla: Srtla? = null
     private val callbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private data class Lens(val id: String, val physical: String? = null)
@@ -74,21 +88,41 @@ class MainActivity : Activity(), ConnectChecker {
         }
         live = control("LIVE", RED) { toggle() }
         rec = control("● Ghi") { record() }
-        val side = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            add(control("⚙ Cài đặt") { settings() }, 80)
-            add(control("Đèn") { torch(it) }, 80)
-            add(control("Mic bật") { mute(it) }, 80)
-            add(control("Lật") { flip() }, 80)
-            add(rec, 80); add(live, 80)
+        val grid = GridLayout(this).apply { columnCount = 2 }
+        fun icon(btn: Button) {
+            btn.textSize = 18f
+            grid.addView(btn, GridLayout.LayoutParams().apply {
+                width = dp(48); height = dp(48); setMargins(dp(4), dp(4), dp(4), dp(4))
+            })
         }
+        rec.text = "⏺"
+        icon(control("⚙️") { settings() }); icon(control("🔦") { torch(it) })
+        icon(control("🎤") { mute(it) }); icon(control("🔄") { flip() })
+        icon(rec); icon(control("🙂") { face(it) })
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            background = pill(Color.argb(90, 0, 0, 0))
+            addView(grid); add(live, 104)
+        }
+        meter = MeterView(this)
+        battery = BatteryView(this)
+        val corner = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(meter, LinearLayout.LayoutParams(dp(110), dp(12)).apply { marginEnd = dp(10) })
+            addView(battery, LinearLayout.LayoutParams(dp(64), dp(26)))
+        }
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        mic.setAudioEffect(object : CustomAudioEffect() {
+            override fun process(pcmBuffer: ByteArray) = pcmBuffer.also { meter.feed(it, it.size) }
+        })
         zoomBar = LinearLayout(this)
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
             setBackgroundColor(Color.BLACK)
             addView(preview, FrameLayout.LayoutParams(-1, -1))
             addView(top, at(Gravity.TOP or Gravity.START))
-            addView(side, at(Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(side, at(Gravity.END or Gravity.BOTTOM))
+            addView(corner, at(Gravity.TOP or Gravity.END))
             addView(zoomBar, at(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         })
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -116,12 +150,18 @@ class MainActivity : Activity(), ConnectChecker {
         camera = Camera2Source(this)
         val s = GenericStream(this, this, camera, mic)
         val (w, h) = listOf(1280 to 720, 1920 to 1080, 854 to 480)[prefs.getInt("res", 0)]
-        val fps = if (prefs.getInt("fps", 0) == 1) 60 else 30
+        val want60 = prefs.getInt("fps", 0) == 1
+        val can60 = info("0")?.get(CC.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 } == true
+        val fps = if (want60 && can60) 60 else 30
+        if (prefs.getBoolean("h265", false)) s.setVideoCodec(VideoCodec.H265)
         if (!s.prepareVideo(w, h, videoBitrate(), fps) || !s.prepareAudio(48000, true, 128_000)) {
             status.text = "Máy không hỗ trợ cấu hình này, hãy đổi trong Cài đặt"
             return
         }
+        s.getStreamClient().resizeCache(600)
+        s.getGlInterface().forceFpsLimit(fps)
         s.startPreview(preview, true)
+        if (want60 && !can60) status.text = "Camera chỉ cho app ngoài 30 FPS, đang chạy 30"
         stream = s
         addZoomButtons()
     }
@@ -149,7 +189,7 @@ class MainActivity : Activity(), ConnectChecker {
         maxZoom = range?.upper ?: main.get(CC.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         if (minZoom < 1f) addButton(minZoom) { setZoom(Lens(mainId), minZoom) }
         else findWide()?.let { (wide, ratio) -> addButton(ratio) { setZoom(wide, 1f) } }
-        listOf(1f, 2f, 4f).filter { it <= maxZoom }.forEach { z -> addButton(z) { setZoom(Lens(mainId), z) } }
+        listOf(0.8f, 1f, 2f, 4f).filter { it >= minZoom }.filter { it <= maxZoom }.forEach { z -> addButton(z) { setZoom(Lens(mainId), z) } }
     }
 
     private fun findWide(): Pair<Lens, Float>? {
@@ -190,6 +230,7 @@ class MainActivity : Activity(), ConnectChecker {
             if (target.id != lens.id) camera.openCameraId(target.id)
             if (target.physical != null) camera.openPhysicalCamera(target.physical)
             lens = target
+            if (faceMode > 0) detectFaces()
         }
         zoom = level
         camera.setZoom(level)
@@ -203,7 +244,7 @@ class MainActivity : Activity(), ConnectChecker {
 
     private fun mute(b: Button) {
         if (mic.isMuted()) mic.unMute() else mic.mute()
-        b.text = if (mic.isMuted()) "Mic tắt" else "Mic bật"
+        b.text = if (mic.isMuted()) "🔇" else "🎤"
         mark(b, mic.isMuted())
     }
 
@@ -218,12 +259,14 @@ class MainActivity : Activity(), ConnectChecker {
         val s = stream ?: return
         if (s.isRecording) {
             s.stopRecord()
-            rec.text = "● Ghi"; mark(rec, false)
+            rec.text = "⏺"; mark(rec, false)
+            if (!s.isStreaming) meter.listen()
             recording?.let { saveToGallery(it) }
         } else {
             val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), "irl_${System.currentTimeMillis()}.mp4")
+            meter.release()
             runCatching { s.startRecord(file.path, listener = RecordController.Listener { }) }
-                .onSuccess { recording = file; rec.text = "■ Dừng ghi"; mark(rec, true) }
+                .onSuccess { recording = file; rec.text = "⏹"; mark(rec, true) }
                 .onFailure { status.text = "Không ghi được: ${it.message}" }
         }
     }
@@ -263,7 +306,7 @@ class MainActivity : Activity(), ConnectChecker {
             }.also { box.addView(it) }
         }
         fun check(t: String, key: String) =
-            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, true) }.also { box.addView(it) }
+            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key != "h265") }.also { box.addView(it) }
         val text = InputType.TYPE_CLASS_TEXT
         val url = field("Máy chủ (srt://, srtla://, rtmp://)", prefs.getString("url", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
         val key = field("Streamid / stream key (để trống nếu link đã có)", prefs.getString("key", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -272,6 +315,7 @@ class MainActivity : Activity(), ConnectChecker {
         val kbps = field("Bitrate video (kbps)", prefs.getInt("kbps", 3000).toString(), InputType.TYPE_CLASS_NUMBER)
         val res = choice("Độ phân giải", listOf("720p", "1080p", "480p"), "res")
         val fps = choice("FPS", listOf("30", "60"), "fps")
+        val h265 = check("Nén H.265 (nhẹ mạng hơn, máy chủ phải hỗ trợ)", "h265")
         val retry = check("Tự kết nối lại", "retry")
         val abr = check("Tự giảm bitrate khi mạng yếu", "abr")
         AlertDialog.Builder(this).setTitle("Cài đặt").setView(ScrollView(this).apply { addView(box) })
@@ -282,7 +326,7 @@ class MainActivity : Activity(), ConnectChecker {
                     .putInt("latency", (latency.text.toString().toIntOrNull() ?: 2000).coerceIn(120, 15000))
                     .putString("pass", pass.text.toString())
                     .putInt("res", res.selectedItemPosition).putInt("fps", fps.selectedItemPosition)
-                    .putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
+                    .putBoolean("h265", h265.isChecked).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
                 recreate()
             }
             .setNegativeButton("Huỷ", null)
@@ -339,6 +383,7 @@ class MainActivity : Activity(), ConnectChecker {
         bitrateAdapter.setMaxBitrate(videoBitrate())
         bitrateAdapter.reset()
         s.getStreamClient().setReTries(if (prefs.getBoolean("retry", true)) 10 else 0)
+        meter.release()
         s.startStream(runCatching { target(server, key) }.getOrElse { return stop("Link sai, cần dạng srtla://host:port") })
         live.text = "DỪNG"
     }
@@ -346,6 +391,7 @@ class MainActivity : Activity(), ConnectChecker {
     private fun stop(message: String) {
         stream?.stopStream()
         closeSrtla()
+        if (stream?.isRecording != true) meter.listen()
         live.text = "LIVE"
         timer.stop(); timer.visibility = View.GONE
         status.text = message
@@ -373,7 +419,40 @@ class MainActivity : Activity(), ConnectChecker {
     override fun onAuthError() = ui { stop("Sai tài khoản hoặc mật khẩu") }
     override fun onAuthSuccess() {}
 
+    private fun detectFaces() = camera.enableFaceDetection(object : FaceDetectorCallback {
+        override fun onGetFaces(faces: Array<Face>, scaleSensor: Rect?, sensorOrientation: Int) {
+            scaleSensor?.let { faceFilter.update(faces, it) }
+        }
+    })
+
+    private fun face(b: Button) {
+        val s = stream ?: return
+        val next = (faceMode + 1) % 5
+        faceFilter.setMode(next == 2 || next == 4, next >= 3)
+        if (next == 0) {
+            s.getGlInterface().clearFilters()
+            camera.disableFaceDetection()
+        } else if (faceMode == 0) {
+            if (!detectFaces()) { status.text = "Camera này không hỗ trợ dò mặt"; return }
+            s.getGlInterface().setFilter(faceFilter)
+        }
+        faceMode = next
+        status.text = listOf("Đã tắt che", "Làm mờ mặt", "Pixel mặt", "Mờ nền, chừa mặt", "Pixel nền, chừa mặt")[next]
+        mark(b, next > 0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (stream?.let { !it.isStreaming && !it.isRecording } == true) meter.listen()
+    }
+
+    override fun onPause() {
+        meter.release()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        unregisterReceiver(batteryReceiver)
         stream?.release()
         closeSrtla()
         super.onDestroy()
