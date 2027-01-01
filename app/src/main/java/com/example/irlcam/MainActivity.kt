@@ -61,10 +61,12 @@ class MainActivity : Activity(), ConnectChecker {
     private var sentBytes = 0L
     private var targetFps = 30
     private var frontMin = 1f
+    private var zoomAnim: android.animation.ValueAnimator? = null
+    private var vpnShown = false
     private var cooling = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
-        override fun run() { drawOverlay(); mark(vpnButton, vpnOn()); handler.postDelayed(this, 1000) }
+        override fun run() { drawOverlay(); val vpn = vpnOn(); if (vpn != vpnShown) { vpnShown = vpn; mark(vpnButton, vpn) }; handler.postDelayed(this, 1000) }
     }
     private val gps = object : LocationListener {
         override fun onLocationChanged(l: Location) { speed = (l.speed * 3.6f).toInt() }
@@ -224,7 +226,7 @@ class MainActivity : Activity(), ConnectChecker {
 
     // Camera phải mở xong mới bật chống rung được
     private fun stabilize() {
-        if (prefs.getBoolean("stab", true)) handler.postDelayed({ camera.enableVideoStabilization() }, 1200)
+        if (prefs.getBoolean("stab", true)) handler.postDelayed({ camera.enableOpticalVideoStabilization(); camera.enableVideoStabilization() }, 1200)
     }
 
     private var lastNetwork: Network? = null
@@ -252,10 +254,14 @@ class MainActivity : Activity(), ConnectChecker {
     }
 
     private fun manager() = getSystemService(CAMERA_SERVICE) as CameraManager
-    private fun info(id: String) = runCatching { manager().getCameraCharacteristics(id) }.getOrNull()
+    // Nhớ lại thông số camera, dò lại mỗi lần lật cam sẽ làm khựng màn hình
+    private val infoCache = HashMap<String, CC?>()
+    private fun info(id: String) = infoCache.getOrPut(id) { runCatching { manager().getCameraCharacteristics(id) }.getOrNull() }
     // Dò cả ID không được liệt kê, phòng khi hãng ẩn camera phụ
-    private fun cameraIds() = (manager().cameraIdList.toList() + (0..63).map { it.toString() })
-        .distinct().filter { info(it) != null }
+    private fun cameraIds() = allIds
+    private val allIds by lazy {
+        (manager().cameraIdList.toList() + (0..63).map { it.toString() }).distinct().filter { info(it) != null }
+    }
     private fun zoomRange(c: CC) = if (Build.VERSION.SDK_INT >= 30) c.get(CC.CONTROL_ZOOM_RATIO_RANGE) else null
     private fun physicalIds(c: CC): Set<String> = if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds else emptySet()
     private fun focal(id: String): Float? {
@@ -272,9 +278,9 @@ class MainActivity : Activity(), ConnectChecker {
         val range = zoomRange(main)
         minZoom = range?.lower ?: 1f
         maxZoom = range?.upper ?: main.get(CC.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
-        if (minZoom < 1f) addButton(minZoom) { setZoom(Lens(mainId), minZoom) }
-        else findWide()?.let { (wide, ratio) -> addButton(ratio) { setZoom(wide, 1f) } }
-        listOf(0.8f, 1f, 2f, 4f).filter { it >= minZoom }.filter { it <= maxZoom }.forEach { z -> addButton(z) { setZoom(Lens(mainId), z) } }
+        if (minZoom < 1f) addButton(minZoom) { smoothZoom(Lens(mainId), minZoom) }
+        else findWide()?.let { (wide, ratio) -> addButton(ratio) { smoothZoom(wide, 1f) } }
+        listOf(0.8f, 1f, 2f, 4f).filter { it >= minZoom }.filter { it <= maxZoom }.forEach { z -> addButton(z) { smoothZoom(Lens(mainId), z) } }
     }
 
     private fun findWide(): Pair<Lens, Float>? {
@@ -309,6 +315,17 @@ class MainActivity : Activity(), ConnectChecker {
         }, 56)
     }
 
+    // Chuyển mức zoom trượt dần thay vì nhảy cái một
+    private fun smoothZoom(target: Lens, level: Float) {
+        zoomAnim?.cancel()
+        if (target != lens) return setZoom(target, level)
+        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, level).apply {
+            duration = 350
+            addUpdateListener { setZoom(target, it.animatedValue as Float) }
+            start()
+        }
+    }
+
     private fun setZoom(target: Lens, level: Float) {
         if (target != lens) {
             if (lens.physical != null) camera.openPhysicalCamera(null)
@@ -339,7 +356,7 @@ class MainActivity : Activity(), ConnectChecker {
         val front = cameraIds().firstOrNull { info(it)?.get(CC.LENS_FACING) == CC.LENS_FACING_FRONT } ?: return
         val toBack = lens.id == front
         zoomBar.removeAllViews()
-        if (toBack) { setZoom(Lens(mainId), 1f); addZoomButtons() } else addFrontButtons(front)
+        if (toBack) { smoothZoom(Lens(mainId), 1f); addZoomButtons() } else addFrontButtons(front)
     }
 
     private fun addFrontButtons(front: String) {
@@ -348,7 +365,7 @@ class MainActivity : Activity(), ConnectChecker {
         val scale = if (low < 1f) 1f else 1.25f
         frontMin = low
         setZoom(Lens(front), low)
-        listOf(if (low < 1f) low else 0.8f, 1f, 2f).forEach { v -> addButton(v) { setZoom(Lens(front), v * scale) } }
+        listOf(if (low < 1f) low else 0.8f, 1f, 2f).forEach { v -> addButton(v) { smoothZoom(Lens(front), v * scale) } }
     }
 
     private fun record() {

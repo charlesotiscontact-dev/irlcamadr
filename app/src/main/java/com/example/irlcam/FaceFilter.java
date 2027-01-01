@@ -15,14 +15,14 @@ import java.util.*;
 
 /** AI (ML Kit) dò mặt ngay trên khung hình đang render, nên vùng che khớp mọi mức zoom và camera. */
 public class FaceFilter extends BaseFilterRender {
-    private static final int W = 384, H = 216;
+    private static final int W = 320, H = 180;
     private static final String VERTEX = "attribute vec4 aPosition; attribute vec4 aTextureCoord;"
         + "uniform mat4 uMVPMatrix; uniform mat4 uSTMatrix; varying vec2 vUv;"
         + "void main(){ gl_Position=uMVPMatrix*aPosition; vUv=(uSTMatrix*aTextureCoord).xy; }";
     private static final String FRAGMENT = "precision mediump float; uniform sampler2D uSampler;"
         + "uniform vec4 uFaces[5]; uniform float uPixel; uniform float uInvert; uniform float uStrength; varying vec2 vUv;"
-        + "vec4 cell(vec2 i,vec2 g){ vec4 s=vec4(0.0); for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++)"
-        + " s+=texture2D(uSampler,(i+0.5+vec2(float(x),float(y))*0.33)/g); return s/9.0; }"
+        + "vec4 cell(vec2 i,vec2 g){ vec4 s=vec4(0.0); for(int x=0;x<2;x++) for(int y=0;y<2;y++)"
+        + " s+=texture2D(uSampler,(i+0.25+vec2(float(x),float(y))*0.5)/g); return s/4.0; }"
         + "void main(){ float m=0.0; for(int i=0;i<5;i++){ vec4 f=uFaces[i];"
         + "  if(f.z>0.0) m=max(m,1.0-smoothstep(0.85,1.1,length((vUv-f.xy)/f.zw))); }"
         + " m=mix(m,1.0-m,uInvert); vec4 c=texture2D(uSampler,vUv); vec4 e=c;"

@@ -1,11 +1,18 @@
-# PhosDroid IRL (Android)
-Livestream RTMP/RTMPS/SRT 720p30, có nút zoom góc siêu rộng, 1x, 2x, 4x và chụm hai ngón để zoom.
+# PhosDroid IRL
 
-## Lấy file APK
-Cách 1: tạo repo mới trên GitHub, tải toàn bộ thư mục này lên (gồm cả `.github`), mở tab Actions,
-chạy "Build APK" rồi tải `irlcam-apk`.
+App livestream IRL cho Android qua SRT, SRTLA (gộp Wi-Fi và 4G) và RTMP.
 
-Cách 2: mở thư mục bằng Android Studio bản mới rồi bấm Run.
+**[Tải APK mới nhất](https://github.com/charlesotiscontact-dev/irlcamadr/releases/latest/download/phosdroid.apk)**
 
-## Dùng
-Dán địa chỉ máy chủ kèm stream key, bấm Phát. Khi đang live phải để app mở trên màn hình.
+Có zoom góc rộng cho cam trước và sau, che mặt bằng AI, tạm nghỉ, khóa cảm ứng, chữ và tốc độ GPS trên stream, ghi hình, nút bật Tailscale.
+
+## Nhật ký cập nhật
+
+### 01/01/2027: mượt hơn, đi xa
+- Zoom trượt mượt, thêm chống rung quang học.
+- Lật camera đỡ khựng, che mặt nhẹ GPU hơn.
+- Cam trước có 0.8x.
+- Đi xa: tự nối lại khi mất sóng hoặc đổi mạng, live khi tắt màn hình, chế độ tiết kiệm data.
+
+### 31/12/2026
+- Bản đầu: livestream, SRT/SRTLA, che mặt, logo và icon riêng.
