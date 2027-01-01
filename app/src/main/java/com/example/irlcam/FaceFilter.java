@@ -46,6 +46,7 @@ public class FaceFilter extends BaseFilterRender {
     public volatile float strength = 0.6f;
     private volatile float pixel, invert;
     private boolean locked;
+    private long lastScan;
     private int program, aPosition, aTexture, misses, rotation, owner = -1;
 
     public FaceFilter() {
@@ -93,7 +94,10 @@ public class FaceFilter extends BaseFilterRender {
         GLES20.glUniform1i(uniform("uSampler"), 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, previousTexId);
-        if (!busy) capture();
+        if (!busy && System.currentTimeMillis() - lastScan > 60) { // khoảng 15 lần/giây cho đỡ nóng
+            lastScan = System.currentTimeMillis();
+            capture();
+        }
         GLES20.glUniformMatrix4fv(uniform("uMVPMatrix"), 1, false, MVPMatrix, 0);
         GLES20.glUniform4fv(uniform("uFaces"), 5, animate(), 0);
         GLES20.glUniform1f(uniform("uPixel"), pixel);

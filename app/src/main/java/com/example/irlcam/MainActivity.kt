@@ -59,6 +59,9 @@ class MainActivity : Activity(), ConnectChecker {
     private var userMuted = false
     private var speed = 0
     private var sentBytes = 0L
+    private var targetFps = 30
+    private var frontMin = 1f
+    private var cooling = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() { drawOverlay(); mark(vpnButton, vpnOn()); handler.postDelayed(this, 1000) }
@@ -170,7 +173,7 @@ class MainActivity : Activity(), ConnectChecker {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 if (stream == null) return false
-                val min = if (lens == Lens(mainId)) minZoom else 1f
+                val min = if (lens == Lens(mainId)) minZoom else frontMin
                 setZoom(lens, (zoom * d.scaleFactor).coerceIn(min, maxZoom))
                 return true
             }
@@ -190,15 +193,17 @@ class MainActivity : Activity(), ConnectChecker {
         else status.text = "Cần quyền camera và micro"
     }
 
-    private fun videoBitrate() = prefs.getInt("kbps", 3000) * 1000
+    private fun videoBitrate() = prefs.getInt("kbps", 3000).let { if (travel()) minOf(it, 2500) else it } * 1000
+    private fun travel() = prefs.getBoolean("travel", false)
 
     private fun setup() {
         camera = Camera2Source(this)
         val s = GenericStream(this, this, camera, mic)
-        val (w, h) = listOf(1280 to 720, 1920 to 1080, 854 to 480)[prefs.getInt("res", 0)]
-        val want60 = prefs.getInt("fps", 0) == 1
+        val (w, h) = listOf(1280 to 720, 1920 to 1080, 854 to 480)[if (travel()) 0 else prefs.getInt("res", 0)]
+        val want60 = !travel() && prefs.getInt("fps", 0) == 1
         val can60 = info("0")?.get(CC.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 } == true
         val fps = if (want60 && can60) 60 else 30
+        targetFps = fps
         if (prefs.getBoolean("h265", false)) s.setVideoCodec(VideoCodec.H265)
         if (!s.prepareVideo(w, h, videoBitrate(), fps) || !s.prepareAudio(48000, true, 128_000)) {
             status.text = "Máy không hỗ trợ cấu hình này, hãy đổi trong Cài đặt"
@@ -213,6 +218,37 @@ class MainActivity : Activity(), ConnectChecker {
         updateOverlay()
         handler.post(tick)
         startGps()
+        stabilize()
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netWatcher)
+    }
+
+    // Camera phải mở xong mới bật chống rung được
+    private fun stabilize() {
+        if (prefs.getBoolean("stab", true)) handler.postDelayed({ camera.enableVideoStabilization() }, 1200)
+    }
+
+    private var lastNetwork: Network? = null
+    private val netWatcher = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val changed = lastNetwork != null && lastNetwork != network
+            lastNetwork = network
+            // SRTLA tự quản lý đường mạng, còn lại thì nối lại ngay khi đổi mạng
+            if (changed) runOnUiThread {
+                val s = stream
+                if (s != null && s.isStreaming && srtla == null) s.getStreamClient().reTry(500, "Đổi mạng")
+            }
+        }
+    }
+
+    private fun keepAlive() {
+        val intent = Intent(this, LiveService::class.java)
+        if (stream?.let { it.isStreaming || it.isRecording } == true) runCatching { startService(intent) }
+        else stopService(intent)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (stream?.isStreaming == true) moveTaskToBack(true) else super.onBackPressed()
     }
 
     private fun manager() = getSystemService(CAMERA_SERVICE) as CameraManager
@@ -279,6 +315,7 @@ class MainActivity : Activity(), ConnectChecker {
             if (target.id != lens.id) camera.openCameraId(target.id)
             if (target.physical != null) camera.openPhysicalCamera(target.physical)
             lens = target
+            stabilize()
         }
         zoom = level
         camera.setZoom(level)
@@ -300,8 +337,18 @@ class MainActivity : Activity(), ConnectChecker {
     private fun flip() {
         if (stream == null) return
         val front = cameraIds().firstOrNull { info(it)?.get(CC.LENS_FACING) == CC.LENS_FACING_FRONT } ?: return
-        setZoom(if (lens.id == front) Lens(mainId) else Lens(front), 1f)
-        for (i in 0 until zoomBar.childCount) mark(zoomBar.getChildAt(i), false)
+        val toBack = lens.id == front
+        zoomBar.removeAllViews()
+        if (toBack) { setZoom(Lens(mainId), 1f); addZoomButtons() } else addFrontButtons(front)
+    }
+
+    private fun addFrontButtons(front: String) {
+        val low = info(front)?.let { zoomRange(it) }?.lower ?: 1f
+        // Máy không cho xuống dưới 1.0 thì 1.0 đã là góc rộng nhất, app camera gốc thường ghi là 0.8x
+        val scale = if (low < 1f) 1f else 1.25f
+        frontMin = low
+        setZoom(Lens(front), low)
+        listOf(if (low < 1f) low else 0.8f, 1f, 2f).forEach { v -> addButton(v) { setZoom(Lens(front), v * scale) } }
     }
 
     private fun record() {
@@ -311,11 +358,12 @@ class MainActivity : Activity(), ConnectChecker {
             rec.foreground = getDrawable(R.drawable.ic_record); mark(rec, false)
             if (!s.isStreaming) meter.listen()
             recording?.let { saveToGallery(it) }
+            keepAlive()
         } else {
             val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), "irl_${System.currentTimeMillis()}.mp4")
             meter.release()
             runCatching { s.startRecord(file.path, listener = RecordController.Listener { }) }
-                .onSuccess { recording = file; rec.foreground = getDrawable(R.drawable.ic_stop); mark(rec, true) }
+                .onSuccess { recording = file; rec.foreground = getDrawable(R.drawable.ic_stop); mark(rec, true); keepAlive() }
                 .onFailure { status.text = "Không ghi được: ${it.message}" }
         }
     }
@@ -355,7 +403,7 @@ class MainActivity : Activity(), ConnectChecker {
             }.also { box.addView(it) }
         }
         fun check(t: String, key: String) =
-            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key != "h265" && key != "hud") }.also { box.addView(it) }
+            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key !in listOf("h265", "hud", "travel", "backup")) }.also { box.addView(it) }
         val text = InputType.TYPE_CLASS_TEXT
         val url = field("Máy chủ (srt://, srtla://, rtmp://)", prefs.getString("url", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
         val key = field("Streamid / stream key (để trống nếu link đã có)", prefs.getString("key", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -368,6 +416,9 @@ class MainActivity : Activity(), ConnectChecker {
         val hud = check("Hiện giờ và tốc độ GPS trên stream", "hud")
         val caption = field("Chữ hiện trên stream (tên, kênh...)", prefs.getString("title", "")!!, text)
         val away = field("Chữ màn hình tạm nghỉ", prefs.getString("brb", "Quay lại ngay")!!, text)
+        val travelBox = check("Chế độ đi xa: 720p30, tối đa 2500 kbps (≈1,2 GB/giờ), latency từ 4000 ms", "travel")
+        val backup = check("Tự ghi dự phòng vào máy khi live", "backup")
+        val stab = check("Chống rung", "stab")
         val retry = check("Tự kết nối lại", "retry")
         val abr = check("Tự giảm bitrate khi mạng yếu", "abr")
         AlertDialog.Builder(this).setTitle("Cài đặt").setView(ScrollView(this).apply { addView(box) })
@@ -379,7 +430,8 @@ class MainActivity : Activity(), ConnectChecker {
                     .putString("pass", pass.text.toString())
                     .putInt("res", res.selectedItemPosition).putInt("fps", fps.selectedItemPosition)
                     .putBoolean("h265", h265.isChecked).putBoolean("hud", hud.isChecked)
-                    .putString("title", caption.text.toString()).putString("brb", away.text.toString()).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
+                    .putString("title", caption.text.toString()).putString("brb", away.text.toString()).putBoolean("travel", travelBox.isChecked).putBoolean("backup", backup.isChecked)
+                    .putBoolean("stab", stab.isChecked).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
                 recreate()
             }
             .setNegativeButton("Huỷ", null)
@@ -396,7 +448,7 @@ class MainActivity : Activity(), ConnectChecker {
         param("streamid", key)
         // Thư viện bắt buộc có streamid, máy chủ không cần thì sẽ bỏ qua
         if (Uri.parse(server).path.orEmpty().trim('/').isEmpty()) param("streamid", "live")
-        param("latency", prefs.getInt("latency", 2000).toString())
+        param("latency", prefs.getInt("latency", 2000).let { if (travel()) maxOf(it, 4000) else it }.toString())
         param("passphrase", prefs.getString("pass", "")!!)
         if (!url.startsWith("srtla://")) return url
         val uri = Uri.parse(url)
@@ -441,10 +493,12 @@ class MainActivity : Activity(), ConnectChecker {
         bitrateAdapter.setMaxBitrate(videoBitrate())
         bitrateAdapter.reset()
         sentBytes = 0
-        s.getStreamClient().setReTries(if (prefs.getBoolean("retry", true)) 10 else 0)
+        s.getStreamClient().setReTries(if (travel() || prefs.getBoolean("retry", true)) Int.MAX_VALUE else 0)
         meter.release()
         s.startStream(runCatching { target(server, key) }.getOrElse { return stop("Link sai, cần dạng srtla://host:port") })
         live.text = "DỪNG"
+        keepAlive()
+        if (prefs.getBoolean("backup", false) && !s.isRecording) record()
     }
 
     private fun stop(message: String) {
@@ -452,6 +506,8 @@ class MainActivity : Activity(), ConnectChecker {
         closeSrtla()
         if (stream?.isRecording != true) meter.listen()
         live.text = "LIVE"
+        if (prefs.getBoolean("backup", false) && stream?.isRecording == true) record()
+        keepAlive()
         timer.stop(); timer.visibility = View.GONE
         status.text = message
     }
@@ -460,12 +516,13 @@ class MainActivity : Activity(), ConnectChecker {
     override fun onConnectionStarted(url: String) = ui { status.text = "Đang kết nối..." }
     override fun onConnectionSuccess() = ui {
         status.text = "● LIVE"
-        timer.base = SystemClock.elapsedRealtime(); timer.visibility = View.VISIBLE; timer.start()
+        if (timer.visibility != View.VISIBLE) timer.base = SystemClock.elapsedRealtime()
+        timer.visibility = View.VISIBLE; timer.start()
     }
     override fun onConnectionFailed(reason: String) = ui {
         val s = stream
         if (s != null && s.isStreaming) {
-            if (s.getStreamClient().reTry(5000, reason)) status.text = "Thử kết nối lại: $reason"
+            if (s.getStreamClient().reTry(3000, reason)) status.text = "Mất kết nối, đang thử lại: $reason"
             else stop("Lỗi: $reason")
         }
     }
@@ -474,8 +531,14 @@ class MainActivity : Activity(), ConnectChecker {
         sentBytes += bitrate / 8
         val hot = Build.VERSION.SDK_INT >= 29 &&
             getSystemService(PowerManager::class.java).currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
-        status.text = "● LIVE ${bitrate / 1000} kbps · ${sentBytes / 1_000_000} MB" +
-            (if (hot) " · MÁY NÓNG" else "") + (srtla?.stats() ?: "")
+        if (hot != cooling) { // máy nóng thì hạ xuống 24 FPS, nguội thì trả lại
+            cooling = hot
+            stream?.getGlInterface()?.forceFpsLimit(if (hot) 24 else targetFps)
+        }
+        val net = getSystemService(ConnectivityManager::class.java).let { it.getNetworkCapabilities(it.activeNetwork) }
+        val roaming = Build.VERSION.SDK_INT >= 28 && net?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false
+        status.text = "● LIVE ${bitrate / 1000} kbps · ${sentBytes / 1_000_000} MB" + (if (roaming) " · ROAMING" else "") +
+            (if (hot) " · NÓNG, đang chạy 24 FPS" else "") + (srtla?.stats() ?: "")
     }
     // Thư viện gọi hàm này cả khi app tự dừng, nên không ghi đè thông báo lỗi
     override fun onDisconnect() {}
@@ -494,10 +557,18 @@ class MainActivity : Activity(), ConnectChecker {
         mark(b, next > 0)
     }
 
+    private var drawn = ""
+
     private fun drawOverlay() {
         if (!overlayOn) return
-        val bitmap = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+        val hud = prefs.getBoolean("hud", false)
+        val time = if (brb || hud) System.currentTimeMillis() / 60000 else 0L
+        val content = "$brb $time ${if (hud) speed else 0}"
+        if (content == drawn) return
+        drawn = content
+        val bitmap = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
+        canvas.scale(0.5f, 0.5f) // ảnh chữ nhỏ bằng 1/4, nạp lên GPU nhẹ hơn
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE; textSize = 34f; isFakeBoldText = true; setShadowLayer(6f, 0f, 2f, Color.BLACK)
         }
@@ -522,6 +593,7 @@ class MainActivity : Activity(), ConnectChecker {
         val add = need && !overlayOn
         if (!need && overlayOn) gl.removeFilter(overlay)
         overlayOn = need
+        drawn = ""
         drawOverlay()
         if (add) gl.addFilter(overlay)
     }
@@ -552,8 +624,13 @@ class MainActivity : Activity(), ConnectChecker {
         root.addView(TextView(this).apply {
             text = "Đã khóa cảm ứng · giữ để mở"; setTextColor(Color.WHITE)
             gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(60), 0, 0)
-            setOnLongClickListener { root.removeView(it); true }
+            setOnLongClickListener { root.removeView(it); brightness(-1f); true }
         }, FrameLayout.LayoutParams(-1, -1))
+        brightness(0.02f) // tiết kiệm pin, đỡ nóng khi đi đường dài
+    }
+
+    private fun brightness(value: Float) {
+        window.attributes = window.attributes.apply { screenBrightness = value }
     }
 
     private fun snapshot() {
@@ -610,6 +687,8 @@ class MainActivity : Activity(), ConnectChecker {
 
     override fun onDestroy() {
         unregisterReceiver(batteryReceiver)
+        if (stream != null) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netWatcher)
+        stopService(Intent(this, LiveService::class.java))
         handler.removeCallbacks(tick)
         getSystemService(LocationManager::class.java).removeUpdates(gps)
         stream?.release()
