@@ -22,6 +22,8 @@ import android.provider.MediaStore
 import android.text.InputType
 import android.view.*
 import android.widget.*
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.video.Camera2Source
@@ -63,6 +65,10 @@ class MainActivity : Activity(), ConnectChecker {
     private var frontMin = 1f
     private var zoomAnim: android.animation.ValueAnimator? = null
     private var vpnShown = false
+    private var remote: View? = null
+    private var askedExtra = false
+    private lateinit var sunBar: LinearLayout
+    private lateinit var sun: SeekBar
     private var cooling = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
@@ -124,6 +130,7 @@ class MainActivity : Activity(), ConnectChecker {
         icon(rec, R.drawable.ic_record); icon(control("") { face(it) }, R.drawable.ic_face)
         icon(control("") { pause(it) }, R.drawable.ic_brb); icon(control("") { lock() }, R.drawable.ic_lock)
         icon(control("") { snapshot() }, R.drawable.ic_photo)
+        icon(control("") { exposure(it) }, R.drawable.ic_sun); icon(control("") { openRemote() }, R.drawable.ic_remote)
         val side = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
             background = pill(Color.argb(90, 0, 0, 0))
@@ -145,6 +152,20 @@ class MainActivity : Activity(), ConnectChecker {
             override fun process(pcmBuffer: ByteArray) = pcmBuffer.also { meter.feed(it, it.size) }
         })
         zoomBar = LinearLayout(this)
+        sun = SeekBar(this)
+        sun.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                if (fromUser) camera.setExposure(value + (info(lens.id)?.get(CC.CONTROL_AE_COMPENSATION_RANGE)?.lower ?: 0))
+            }
+            override fun onStartTrackingTouch(bar: SeekBar) {}
+            override fun onStopTrackingTouch(bar: SeekBar) {}
+        })
+        sunBar = LinearLayout(this).apply {
+            background = pill(DARK); gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            setPadding(dp(14), dp(2), dp(6), dp(2))
+            addView(TextView(context).apply { text = "Sáng"; setTextColor(Color.WHITE) })
+            addView(sun, LinearLayout.LayoutParams(dp(200), dp(36)))
+        }
         faceFilter.strength = prefs.getInt("blur", 60) / 100f
         blurBar = LinearLayout(this).apply {
             background = pill(DARK); gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
@@ -171,6 +192,16 @@ class MainActivity : Activity(), ConnectChecker {
             addView(corner, at(Gravity.TOP or Gravity.END))
             addView(zoomBar, at(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             addView(blurBar, at(Gravity.BOTTOM or Gravity.START).apply { bottomMargin = dp(64) })
+            addView(sunBar, at(Gravity.BOTTOM or Gravity.START).apply { bottomMargin = dp(112) })
+            if (prefs.getBoolean("grid", false)) addView(object : View(context) {
+                private val line = Paint().apply { color = 0x66FFFFFF; strokeWidth = 2f }
+                override fun onDraw(canvas: Canvas) {
+                    for (i in 1..2) {
+                        canvas.drawLine(width * i / 3f, 0f, width * i / 3f, height.toFloat(), line)
+                        canvas.drawLine(0f, height * i / 3f, width.toFloat(), height * i / 3f, line)
+                    }
+                }
+            }, 1, FrameLayout.LayoutParams(-1, -1))
         })
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -180,7 +211,12 @@ class MainActivity : Activity(), ConnectChecker {
                 return true
             }
         })
-        preview.setOnTouchListener { _, e -> pinch.onTouchEvent(e) }
+        preview.setOnTouchListener { v, e ->
+            pinch.onTouchEvent(e)
+            // chạm nhanh một ngón để lấy nét
+            if (e.action == MotionEvent.ACTION_UP && e.eventTime - e.downTime < 200 && stream != null) camera.tapToFocus(v, e)
+            true
+        }
         val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) setup()
         else requestPermissions(needed, 1)
@@ -207,7 +243,7 @@ class MainActivity : Activity(), ConnectChecker {
         val fps = if (want60 && can60) 60 else 30
         targetFps = fps
         if (prefs.getBoolean("h265", false)) s.setVideoCodec(VideoCodec.H265)
-        if (!s.prepareVideo(w, h, videoBitrate(), fps) || !s.prepareAudio(48000, true, 128_000)) {
+        if (!s.prepareVideo(w, h, videoBitrate(), fps, listOf(2, 1, 4)[prefs.getInt("gop", 0)]) || !s.prepareAudio(48000, true, listOf(128_000, 96_000, 192_000)[prefs.getInt("abit", 0)])) {
             status.text = "Máy không hỗ trợ cấu hình này, hãy đổi trong Cài đặt"
             return
         }
@@ -250,7 +286,7 @@ class MainActivity : Activity(), ConnectChecker {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (stream?.isStreaming == true) moveTaskToBack(true) else super.onBackPressed()
+        if (remote != null) closeRemote() else if (stream?.isStreaming == true) moveTaskToBack(true) else super.onBackPressed()
     }
 
     private fun manager() = getSystemService(CAMERA_SERVICE) as CameraManager
@@ -420,12 +456,25 @@ class MainActivity : Activity(), ConnectChecker {
             }.also { box.addView(it) }
         }
         fun check(t: String, key: String) =
-            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key !in listOf("h265", "hud", "travel", "backup")) }.also { box.addView(it) }
+            CheckBox(this).apply { text = t; isChecked = prefs.getBoolean(key, key !in listOf("h265", "hud", "travel", "backup", "grid")) }.also { box.addView(it) }
         val text = InputType.TYPE_CLASS_TEXT
+        val slot = choice("Hồ sơ máy chủ", listOf("Máy chủ 1", "Máy chủ 2", "Máy chủ 3"), "profile")
         val url = field("Máy chủ (srt://, srtla://, rtmp://)", prefs.getString("url", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
         val key = field("Streamid / stream key (để trống nếu link đã có)", prefs.getString("key", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         val latency = field("SRT latency (ms)", prefs.getInt("latency", 2000).toString(), InputType.TYPE_CLASS_NUMBER)
         val pass = field("SRT passphrase (nếu có)", prefs.getString("pass", "")!!, text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        slot.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            var last = prefs.getInt("profile", 0)
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, i: Int, id: Long) {
+                if (i == last) return
+                last = i
+                // hồ sơ đang dùng mà chưa lưu riêng thì lấy giá trị hiện tại, khỏi bị xóa trắng
+                fun saved(name: String) =
+                    prefs.getString("$name$i", if (i == prefs.getInt("profile", 0)) prefs.getString(name, "") else "") ?: ""
+                url.setText(saved("url")); key.setText(saved("key")); pass.setText(saved("pass"))
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
         val kbps = field("Bitrate video (kbps)", prefs.getInt("kbps", 3000).toString(), InputType.TYPE_CLASS_NUMBER)
         val res = choice("Độ phân giải", listOf("720p", "1080p", "480p"), "res")
         val fps = choice("FPS", listOf("30", "60"), "fps")
@@ -433,6 +482,11 @@ class MainActivity : Activity(), ConnectChecker {
         val hud = check("Hiện giờ và tốc độ GPS trên stream", "hud")
         val caption = field("Chữ hiện trên stream (tên, kênh...)", prefs.getString("title", "")!!, text)
         val away = field("Chữ màn hình tạm nghỉ", prefs.getString("brb", "Quay lại ngay")!!, text)
+        val pc = field("Máy tính (TailRemote), ví dụ pc.tail123.ts.net", prefs.getString("pc", "")!!, text or InputType.TYPE_TEXT_VARIATION_URI)
+        val gop = choice("Keyframe", listOf("2 giây", "1 giây", "4 giây"), "gop")
+        val abit = choice("Âm thanh", listOf("128 kbps", "96 kbps", "192 kbps"), "abit")
+        val gridBox = check("Lưới căn khung hình", "grid")
+        val confirm = check("Hỏi trước khi dừng live", "confirm")
         val travelBox = check("Chế độ đi xa: 720p30, tối đa 2500 kbps (≈1,2 GB/giờ), latency từ 4000 ms", "travel")
         val backup = check("Tự ghi dự phòng vào máy khi live", "backup")
         val stab = check("Chống rung", "stab")
@@ -445,10 +499,16 @@ class MainActivity : Activity(), ConnectChecker {
                     .putInt("kbps", (kbps.text.toString().toIntOrNull() ?: 3000).coerceIn(300, 20000))
                     .putInt("latency", (latency.text.toString().toIntOrNull() ?: 2000).coerceIn(120, 15000))
                     .putString("pass", pass.text.toString())
+                    .putInt("profile", slot.selectedItemPosition)
+                    .putString("url${slot.selectedItemPosition}", url.text.toString().trim())
+                    .putString("key${slot.selectedItemPosition}", key.text.toString().trim())
+                    .putString("pass${slot.selectedItemPosition}", pass.text.toString())
                     .putInt("res", res.selectedItemPosition).putInt("fps", fps.selectedItemPosition)
                     .putBoolean("h265", h265.isChecked).putBoolean("hud", hud.isChecked)
                     .putString("title", caption.text.toString()).putString("brb", away.text.toString()).putBoolean("travel", travelBox.isChecked).putBoolean("backup", backup.isChecked)
-                    .putBoolean("stab", stab.isChecked).putBoolean("retry", retry.isChecked).putBoolean("abr", abr.isChecked).apply()
+                    .putBoolean("stab", stab.isChecked).putBoolean("retry", retry.isChecked).putString("pc", pc.text.toString().trim())
+                    .putInt("gop", gop.selectedItemPosition).putInt("abit", abit.selectedItemPosition)
+                    .putBoolean("grid", gridBox.isChecked).putBoolean("confirm", confirm.isChecked).putBoolean("abr", abr.isChecked).apply()
                 recreate()
             }
             .setNegativeButton("Huỷ", null)
@@ -503,7 +563,12 @@ class MainActivity : Activity(), ConnectChecker {
 
     private fun toggle() {
         val s = stream ?: return
-        if (s.isStreaming) return stop("Đã dừng")
+        if (s.isStreaming) {
+            if (!prefs.getBoolean("confirm", true)) return stop("Đã dừng")
+            AlertDialog.Builder(this).setMessage("Dừng live?")
+                .setPositiveButton("Dừng") { _, _ -> stop("Đã dừng") }.setNegativeButton("Live tiếp", null).show()
+            return
+        }
         val server = prefs.getString("url", "")!!
         val key = prefs.getString("key", "")!!
         if (listOf("rtmp://", "rtmps://", "srt://", "srtla://").none { server.startsWith(it) }) return settings()
@@ -616,11 +681,17 @@ class MainActivity : Activity(), ConnectChecker {
     }
 
     private fun startGps() {
-        if (!prefs.getBoolean("hud", false)) return
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 2)
+        val hud = prefs.getBoolean("hud", false)
+        val need = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (hud) need.addAll(listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        need.removeAll { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty() && !askedExtra) {
+            askedExtra = true
+            requestPermissions(need.toTypedArray(), 2)
             return
         }
+        if (!hud) return
         runCatching {
             getSystemService(LocationManager::class.java)
                 .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gps)
@@ -690,6 +761,64 @@ class MainActivity : Activity(), ConnectChecker {
         runCatching { startActivity(Intent(action).setPackage(app)) }
             .onFailure { sendBroadcast(Intent(action).setClassName(app, "$app.IPNReceiver")) }
         status.text = if (on) "Đang tắt Tailscale..." else "Đang bật Tailscale..."
+    }
+
+    private fun exposure(b: Button) {
+        if (stream == null) return
+        val show = sunBar.visibility != View.VISIBLE
+        val range = info(lens.id)?.get(CC.CONTROL_AE_COMPENSATION_RANGE)
+        if (show && range != null) {
+            sun.max = range.upper - range.lower
+            sun.progress = camera.getExposure() - range.lower
+        }
+        sunBar.visibility = if (show) View.VISIBLE else View.GONE
+        mark(b, show)
+    }
+
+    // Điều khiển máy tính qua trang web của TailRemote, live vẫn chạy phía dưới
+    private fun openRemote() {
+        var address = prefs.getString("pc", "")!!
+        if (address.isEmpty()) {
+            status.text = "Nhập địa chỉ máy tính trong Cài đặt"
+            return
+        }
+        if (!address.startsWith("http")) address = "https://$address"
+        if (!address.substringAfter("://").trimEnd('/').contains(':')) address = address.trimEnd('/') + ":7443"
+        if (!vpnOn() && (".ts.net" in address || "//100." in address)) tailscale()
+        val web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webViewClient = WebViewClient()
+            loadUrl(address)
+        }
+        val box = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(web, FrameLayout.LayoutParams(-1, -1))
+            val label = if (stream?.isStreaming == true) "✕ LIVE" else "✕"
+            addView(control(label) { closeRemote() },
+                FrameLayout.LayoutParams(dp(76), dp(34), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        }
+        (preview.parent as FrameLayout).addView(box, FrameLayout.LayoutParams(-1, -1))
+        remote = box
+    }
+
+    private fun closeRemote() {
+        val box = remote as? FrameLayout ?: return
+        (box.parent as FrameLayout).removeView(box)
+        (box.getChildAt(0) as WebView).destroy()
+        remote = null
+    }
+
+    // Nút âm lượng để zoom khi cầm một tay
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val up = keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        if (stream != null && remote == null && (up || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            val min = if (lens == Lens(mainId)) minZoom else frontMin
+            setZoom(lens, (zoom * if (up) 1.1f else 0.91f).coerceIn(min, maxOf(min, maxZoom)))
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onResume() {

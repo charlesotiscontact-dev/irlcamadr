@@ -20,17 +20,80 @@ public class FaceFilter extends BaseFilterRender {
         + "uniform mat4 uMVPMatrix; uniform mat4 uSTMatrix; varying vec2 vUv;"
         + "void main(){ gl_Position=uMVPMatrix*aPosition; vUv=(uSTMatrix*aTextureCoord).xy; }";
     private static final String FRAGMENT = "precision mediump float; uniform sampler2D uSampler;"
-        + "uniform vec4 uFaces[5]; uniform float uPixel; uniform float uInvert; uniform float uStrength; varying vec2 vUv;"
+        + "uniform vec4 uFaces[5]; uniform float uPixel; uniform float uInvert; uniform float uStrength; uniform sampler2D uBlur; varying vec2 vUv;"
         + "vec4 cell(vec2 i,vec2 g){ vec4 s=vec4(0.0); for(int x=0;x<2;x++) for(int y=0;y<2;y++)"
         + " s+=texture2D(uSampler,(i+0.25+vec2(float(x),float(y))*0.5)/g); return s/4.0; }"
         + "void main(){ float m=0.0; for(int i=0;i<5;i++){ vec4 f=uFaces[i];"
-        + "  if(f.z>0.0) m=max(m,1.0-smoothstep(0.85,1.1,length((vUv-f.xy)/f.zw))); }"
+        + "  if(f.z>0.0) m=max(m,1.0-smoothstep(0.7,1.15,length((vUv-f.xy)/f.zw))); }"
         + " m=mix(m,1.0-m,uInvert); vec4 c=texture2D(uSampler,vUv); vec4 e=c;"
         + " if(m>0.0){ float n=mix(96.0,9.0,uStrength); vec2 g=vec2(n,n*0.5625);"
         + "  if(uPixel>0.5) e=cell(floor(vUv*g),g);"
-        + "  else { vec2 q=vUv*g-0.5; vec2 i=floor(q); vec2 t=smoothstep(0.0,1.0,fract(q));"
-        + "   e=mix(mix(cell(i,g),cell(i+vec2(1.0,0.0),g),t.x),mix(cell(i+vec2(0.0,1.0),g),cell(i+vec2(1.0,1.0),g),t.x),t.y); } }"
+        + "  else e=texture2D(uBlur,vUv); }"
         + " gl_FragColor=mix(c,e,m); }";
+
+    // Mờ Gaussian thật: thu nhỏ khung hình rồi làm mờ ngang, dọc nhiều lượt
+    private static final String BLUR = "precision mediump float; uniform sampler2D uSampler; uniform vec2 uStep;"
+        + "uniform float uBox; varying vec2 vUv; vec4 t(vec2 o){ return texture2D(uSampler,vUv+o); }"
+        + "void main(){ if(uBox>0.5){ vec2 f=vec2(uStep.x,-uStep.y); gl_FragColor=(t(uStep)+t(-uStep)+t(f)+t(-f))*0.25; }"
+        + " else gl_FragColor=t(vec2(0.0))*0.227027+(t(uStep*1.3846)+t(-uStep*1.3846))*0.316216"
+        + "  +(t(uStep*3.2308)+t(-uStep*3.2308))*0.070270; }";
+    private int blurProgram;
+    private final int[] blurFbo = new int[2], blurTex = new int[2];
+
+    private static void target(int[] fbos, int[] textures, int i) {
+        int[] one = new int[1];
+        GLES20.glGenTextures(1, one, 0);
+        textures[i] = one[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, one[0]);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, W, H, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        for (int p : new int[]{GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_TEXTURE_MAG_FILTER})
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, p, GLES20.GL_LINEAR);
+        for (int p : new int[]{GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_TEXTURE_WRAP_T})
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, p, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glGenFramebuffers(1, one, 0);
+        fbos[i] = one[0];
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, one[0]);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, textures[i], 0);
+    }
+
+    private void quad(int prog) {
+        GLES20.glUseProgram(prog);
+        int pos = GLES20.glGetAttribLocation(prog, "aPosition"), uv = GLES20.glGetAttribLocation(prog, "aTextureCoord");
+        squareVertex.position(SQUARE_VERTEX_DATA_POS_OFFSET);
+        GLES20.glVertexAttribPointer(pos, 3, GLES20.GL_FLOAT, false, SQUARE_VERTEX_DATA_STRIDE_BYTES, squareVertex);
+        GLES20.glEnableVertexAttribArray(pos);
+        squareVertex.position(SQUARE_VERTEX_DATA_UV_OFFSET);
+        GLES20.glVertexAttribPointer(uv, 2, GLES20.GL_FLOAT, false, SQUARE_VERTEX_DATA_STRIDE_BYTES, squareVertex);
+        GLES20.glEnableVertexAttribArray(uv);
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uSTMatrix"), 1, false, STMatrix, 0);
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uMVPMatrix"), 1, false, MVPMatrix, 0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uSampler"), 0);
+    }
+
+    private void pass(int to, int from, float x, float y, float box) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, to);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, from);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(blurProgram, "uStep"), x, y);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(blurProgram, "uBox"), box);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    private void renderBlur() {
+        int[] old = new int[5];
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, old, 0);
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, old, 1);
+        quad(blurProgram);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glViewport(0, 0, W, H);
+        pass(blurFbo[0], previousTexId, 0.25f / W, 0.25f / H, 1);
+        float step = 0.7f + 1.3f * strength;
+        for (int i = 0; i < 1 + (int) (strength * 3.99f); i++) {
+            pass(blurFbo[1], blurTex[0], step / W, 0, 0);
+            pass(blurFbo[0], blurTex[1], 0, step / H, 0);
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, old[0]);
+        GLES20.glViewport(old[1], old[2], old[3], old[4]);
+    }
 
     private static class Track { final float[] now = new float[4], goal = new float[4]; long seen; }
 
@@ -77,12 +140,16 @@ public class FaceFilter extends BaseFilterRender {
         GLES20.glGenFramebuffers(1, fbo, 0);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo[0]);
         GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex[0], 0);
+        blurProgram = GlUtil.createProgram(VERTEX, BLUR);
+        target(blurFbo, blurTex, 0);
+        target(blurFbo, blurTex, 1);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, old[0]);
     }
 
     private int uniform(String name) { return GLES20.glGetUniformLocation(program, name); }
 
     @Override protected void drawFilter() {
+        if (pixel == 0) renderBlur();
         GLES20.glUseProgram(program);
         squareVertex.position(SQUARE_VERTEX_DATA_POS_OFFSET);
         GLES20.glVertexAttribPointer(aPosition, 3, GLES20.GL_FLOAT, false, SQUARE_VERTEX_DATA_STRIDE_BYTES, squareVertex);
@@ -94,6 +161,10 @@ public class FaceFilter extends BaseFilterRender {
         GLES20.glUniform1i(uniform("uSampler"), 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, previousTexId);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTex[0]);
+        GLES20.glUniform1i(uniform("uBlur"), 1);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         if (!busy && System.currentTimeMillis() - lastScan > 60) { // khoảng 15 lần/giây cho đỡ nóng
             lastScan = System.currentTimeMillis();
             capture();
@@ -182,6 +253,9 @@ public class FaceFilter extends BaseFilterRender {
 
     @Override public void release() {
         GLES20.glDeleteProgram(program);
+        GLES20.glDeleteProgram(blurProgram);
+        GLES20.glDeleteFramebuffers(2, blurFbo, 0);
+        GLES20.glDeleteTextures(2, blurTex, 0);
         GLES20.glDeleteFramebuffers(1, fbo, 0);
         GLES20.glDeleteTextures(1, tex, 0);
     }

@@ -8,6 +8,12 @@ Có zoom góc rộng cho cam trước và sau, che mặt bằng AI, tạm nghỉ
 
 ## Nhật ký cập nhật
 
+### 01/01/2027: điều khiển máy tính, mờ mịn
+- Làm mờ Gaussian thật, viền mềm.
+- Điều khiển máy tính qua TailRemote ngay trong app.
+- 3 hồ sơ máy chủ, chỉnh sáng, chạm lấy nét, zoom bằng nút âm lượng, lưới, hỏi trước khi dừng live.
+- APK nhẹ hơn, có thông báo khi live nền.
+
 ### 01/01/2027: mượt hơn, đi xa
 - Zoom trượt mượt, thêm chống rung quang học.
 - Lật camera đỡ khựng, che mặt nhẹ GPU hơn.
